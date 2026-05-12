@@ -3,6 +3,18 @@ name = "spfrep"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+name="spfrep"
+path="src/DAG.rs"
+
+[dev-dependencies]
+criterion = "0.8.2"
 [dependencies]
+ash = "0.38.0"
 rspirv = "0.13.0"
 smallvec = "1.15.1"
+[[bench]]
+name = "bench"
+harness = false
+[profile.bench]
+debug = true
