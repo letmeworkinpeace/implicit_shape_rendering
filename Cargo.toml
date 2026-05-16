@@ -10,9 +10,13 @@ path="src/DAG.rs"
 [dev-dependencies]
 criterion = "0.8.2"
 [dependencies]
+anyhow = "1.0.102"
 ash = "0.38.0"
+ash-window = "0.13.0"
+raw-window-handle = "0.6.2"
 rspirv = "0.13.0"
 smallvec = "1.15.1"
+winit = "0.30.13"
 [[bench]]
 name = "bench"
 harness = false
