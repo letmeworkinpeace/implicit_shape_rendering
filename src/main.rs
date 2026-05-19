@@ -1,5 +1,9 @@
-use rspirv::binary::{Assemble, Disassemble};
-use std::{fs::File, io::Write, path::Path};
+use rspirv::{
+    binary::{Assemble, Disassemble},
+    dr::Operand,
+};
+use shaderc::ShaderKind;
+use std::{fs::File, io::Write, path::Path, process::id};
 use winit::{
     self,
     application::ApplicationHandler,
@@ -12,6 +16,7 @@ use winit::{
 use crate::DAG::Parser;
 
 mod DAG;
+mod shader;
 mod vulkan;
 
 #[derive(Default)]
@@ -62,16 +67,119 @@ impl ApplicationHandler for App {
 }
 
 fn main() {
-    let eventloop = winit::event_loop::EventLoop::new().unwrap();
-    eventloop.set_control_flow(winit::event_loop::ControlFlow::Poll);
-    let mut app = App::default();
-    app.width = 720;
-    app.height = 1280;
-    eventloop.run_app(&mut app);
-    /*
-    let mut parser = Parser::new(
-        "nanfill(sin(x) + cos(y) + tan(z) + asin(x) + acos(y) + atan(z) + atan2(sin(x), cos(y)) + log(abs(x) + 1.0) + exp(y) + sqrt(abs(z) + 1.0) + square(x) + square(y) + square(z) + min(sin(x), cos(y)) + max(cos(y), tan(z)) + min(square(x), square(y)) + max(square(y), square(z)) + pow(abs(x) + 1.0, 2.0) + pow(abs(y) + 1.0, 3.0) + pow(abs(z) + 1.0, 0.5) + x * y + y * z + x * z + x * y * z + x / (abs(y) + 1.0) + y / (abs(z) + 1.0) + z / (abs(x) + 1.0) + x % 0.5 + y % 0.3 + z % 0.7 + -x + -y + -z + -(sin(x)) + -(cos(y)) + -(tan(z)) + sin(x + y) + cos(y + z) + tan(x + z) + sin(x * y) + cos(y * z) + log(abs(sin(x)) + 1.0) + exp(cos(y)) + sqrt(abs(tan(z)) + 1.0) + sin(square(x)) + cos(square(y)) + tan(square(z)) + pow(abs(sin(x)) + 1.0, 2.0) + min(sin(x + y), cos(y + z)) + max(tan(x + z), sin(x * y)) + atan2(sin(x + y), cos(y + z)) + nanfill(log(abs(x - y) + 1.0), 0.0) + nanfill(sqrt(abs(y - z) + 1.0), 0.0) + nanfill(pow(abs(sin(x)), 0.5), 0.0), 0.0)",
+    /*let eventloop = winit::event_loop::EventLoop::new().unwrap();
+        eventloop.set_control_flow(winit::event_loop::ControlFlow::Poll);
+        let mut app = App::default();
+        app.width = 720;
+        app.height = 1280;
+        eventloop.run_app(&mut app);
+    */
+
+    let md = shader::shader2spirv(
+        r#"
+        #version 450
+
+        layout(location = 0) out vec4 out_color;
+
+        float frep(float x, float y, float z) {
+            return x+y+z;
+        }
+
+        vec3 palette(float t) {
+            return vec3(
+                0.5 + 0.5 * sin(t),
+                0.5 + 0.5 * sin(t + 2.094),
+                0.5 + 0.5 * sin(t + 4.188)
+            );
+        }
+
+        float checker(vec2 uv) {
+            ivec2 c = ivec2(floor(uv * 10.0));
+            return float((c.x + c.y) & 1);
+        }
+
+        vec3 apply_lighting(vec3 color, vec2 uv) {
+            vec2 light_pos = vec2(0.7, 0.7);
+            float dist = length(uv - light_pos);
+
+            float intensity = 1.0 / (1.0 + dist * 8.0);
+
+            return color * intensity;
+        }
+
+        void main() {
+            vec2 uv = gl_FragCoord.xy / vec2(800.0, 600.0);
+
+            float mask = frep(uv.x,uv.y,1);
+
+            vec3 base = palette(uv.x * 8.0);
+
+            float chk = checker(uv);
+
+            vec3 color = mix(base, vec3(chk), 0.2);
+
+            color = apply_lighting(color, uv);
+
+            color *= mask;
+
+            out_color = vec4(color, 1.0);
+        }"#,
+        ShaderKind::Fragment,
     );
+    let mut l2 = rspirv::dr::Loader::new();
+    rspirv::binary::parse_words(md, &mut l2).unwrap();
+    let mut module = l2.module();
+    // println!("The assembled. {}", module.disassemble());
+    let mut words = module.assemble();
+    let mut f = File::create(Path::new("old.spv")).unwrap();
+    let mut f1 = File::create(Path::new("old.spvtext")).unwrap();
+    f1.write_all(module.disassemble().as_bytes());
+    let bytes: Vec<u8> = unsafe {
+        let ptr = words.as_mut_ptr() as *mut u8;
+        let len = words.len() * 4;
+        let cap = words.capacity() * 4;
+        std::mem::forget(words);
+        Vec::from_raw_parts(ptr, len, cap)
+    };
+    f.write(&bytes[0..]).unwrap();
+    /*
+    let mut parser = Parser::new("nanfill(sin(x) + cos(y) + tan(z) + asin(x) + acos(y) , 0.0)");
+    let _root = parser.parse().unwrap();
+    let s = parser.dag.generate_spirv();*/
+
+    /*   for x in &s {
+            print!("0x{:x} ", x);
+        }
+
+        let mut loader = rspirv::dr::Loader::new();
+        rspirv::binary::parse_words(&s, &mut loader).unwrap();
+        let module = loader.module();
+        let mut f = File::create(Path::new("parserspv.spv")).unwrap();
+        let mut words = module.assemble();
+    */
+
+    let mut parser = Parser::new("nanfill(sin(x) + cos(y) + tan(z) + asin(x) + acos(y) , 0.0)");
+    let _root = parser.parse().unwrap();
+    let s = parser.dag.inject_spirv(&mut module);
+
+    // println!("The assembled.New {}", module.disassemble());
+    {
+        let mut words = module.assemble();
+
+        let mut f1 = File::create(Path::new("new.spvtext")).unwrap();
+        f1.write_all(module.disassemble().as_bytes());
+        let mut f = File::create(Path::new("new.spv")).unwrap();
+        let bytes: Vec<u8> = unsafe {
+            let ptr = words.as_mut_ptr() as *mut u8;
+            let len = words.len() * 4;
+            let cap = words.capacity() * 4;
+            std::mem::forget(words);
+            Vec::from_raw_parts(ptr, len, cap)
+        };
+        f.write(&bytes[0..]).unwrap();
+    }
+    /*
+    let mut parser = Parser::new("nanfill(sin(x) + cos(y) + tan(z) + asin(x) + acos(y) , 0.0)");
     let _root = parser.parse().unwrap();
     let s = parser.dag.generate_spirv();
 

@@ -1,3 +1,5 @@
+use rspirv::binary::Disassemble;
+use rspirv::dr::{Block, Function, Instruction, Module};
 use rspirv::spirv::Word;
 use rspirv::{
     binary::Assemble,
@@ -7,7 +9,7 @@ use rspirv::{
 use std::collections::{BTreeMap, btree_map::Entry};
 
 pub type NodeId = u32;
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub enum Op {
     Square,
     Sqrt,
@@ -37,7 +39,7 @@ pub enum Op {
     Z,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd, Debug)]
 pub struct Node {
     pub op: Op,
     pub args: [NodeId; 2],
@@ -325,6 +327,13 @@ pub enum ParseError {
     ExpectedComma,
     TrailingInput,
 }
+/*
+ * Design, We will take a function from the parser thingy and add our own shit.
+ * 1 -  Recompute is not a big issue
+ * 2 - I thing we can just accomplish that by taking more than the highest valued id. lets take highest value and add that by idk..3;
+ * 3 - 3? teen tigada kaam bigada
+ * 4 - After that we proceed normally and doing computation multiple times is a cost we accept and a thing that is too rare to optimize for.
+ */
 
 pub struct DAG {
     pub nodes: Vec<Node>,
@@ -357,258 +366,536 @@ impl DAG {
             }
         }
     }
-    pub fn generate_spirv(&self) -> Vec<u32> {
-        let mut b = rspirv::dr::Builder::new();
-        b.set_version(1, 6);
-        let glsl = b.ext_inst_import("GLSL.std.450");
-        b.capability(spirv::Capability::Shader);
-        b.capability(spirv::Capability::VulkanMemoryModel);
-        b.capability(spirv::Capability::Linkage);
+    /*
+     *
+     * TODO:
+     *  - Add ways to add typebool type as it wont be present as not needed, probably.
+     *  - Debug and fix NANFILL.
+     *  - Fix Constant
+     *  - Fix the bound value.
+     *  - Write true static shader, Get most values at compile time  if possible. Use macros if required.
+     */
 
-        b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::Vulkan);
-        let float = b.type_float(32, None);
-        let bool = b.type_bool();
-        let pointvec = b.type_vector(float, 3);
-        let vf = b.type_function(float, vec![float, float, float]);
-        let fn_begin = b
-            .begin_function(float, None, spirv::FunctionControl::NONE, vf)
+    pub fn inject_spirv(&self, md: &mut Module) /*-> Module*/
+    {
+        let glsl450_id = md
+            .ext_inst_imports
+            .iter()
+            .find_map(|inst| match &inst.operands[..] {
+                [Operand::LiteralString(name)] if name == "GLSL.std.450" => inst.result_id,
+
+                _ => None,
+            })
+            .expect("missing GLSL.std.450 import");
+        let fid = md
+            .debug_names
+            .iter()
+            .find_map(|x| match &x.operands[..] {
+                [Operand::IdRef(id), Operand::LiteralString(name)] if name == "frep(f1;f1;f1;" => {
+                    Some(*id)
+                }
+
+                _ => None,
+            })
+            .expect("missing frep");
+        let func = md
+            .functions
+            .iter_mut()
+            .find(|x| x.def_id() == Some(fid))
             .unwrap();
-        b.decorate(
-            fn_begin,
-            spirv::Decoration::LinkageAttributes,
-            [
-                Operand::LiteralString("frep".into()),
-                Operand::LinkageType(spirv::LinkageType::Export),
-            ],
-        );
-        let x = b.function_parameter(float).unwrap();
-        let y = b.function_parameter(float).unwrap();
-        let z = b.function_parameter(float).unwrap();
 
+        let mut id: u32 = md.header.as_ref().unwrap().bound; //offset;
+
+        let float = md
+            .types_global_values
+            .iter()
+            .find(|inst| {
+                if inst.class.opcode != spirv::Op::TypeFloat {}
+                matches!(inst.operands.as_slice(), [Operand::LiteralBit32(32)])
+            })
+            .unwrap()
+            .result_id
+            .unwrap();
+        md.types_global_values.push(Instruction::new(
+            spirv::Op::TypeBool,
+            None,
+            Some(id),
+            vec![],
+        ));
+        let bool = id;
+        id += 1;
+        func.blocks.clear();
+        let mut block = Block::new();
+
+        block
+            .instructions
+            .push(Instruction::new(spirv::Op::Label, None, Some(id), vec![]));
+        id += 1;
+
+        let x = {
+            block.instructions.push(Instruction::new(
+                spirv::Op::Load,
+                Some(float),
+                Some(id),
+                vec![Operand::IdRef(func.parameters[0].result_id.unwrap())],
+            ));
+            id
+        };
+        id += 1;
+
+        let y = {
+            block.instructions.push(Instruction::new(
+                spirv::Op::Load,
+                Some(float),
+                Some(id),
+                vec![Operand::IdRef(func.parameters[1].result_id.unwrap())],
+            ));
+            id
+        };
+        id += 1;
+        let z = {
+            block.instructions.push(Instruction::new(
+                spirv::Op::Load,
+                Some(float),
+                Some(id),
+                vec![Operand::IdRef(func.parameters[2].result_id.unwrap())],
+            ));
+            id
+        };
+        id += 1;
         let mut values: Vec<Word> = vec![0; self.nodes.len()];
-        let block = b.begin_block(None).unwrap();
+        let offset = 0; //md.header.as_ref().unwrap().bound;
+        //let mut id: u32 = md.header.as_ref().unwrap().bound; //offset;
+        dbg!(offset);
+        dbg!(id);
 
         for (i, k) in self.nodes.iter().enumerate() {
-            let id: u32 = match k.op {
+            println!("----------");
+            dbg!(i);
+            dbg!(k);
+            dbg!(id);
+            id = match k.op {
                 Op::Square => {
-                    let cid = values[k.args[0] as usize];
-                    b.f_mul(float, None, cid, cid).unwrap()
+                    let cid = values[k.args[0] as usize] + offset;
+                    dbg!(cid);
+                    id += 1;
+                    block.instructions.push(Instruction::new(
+                        spirv::Op::FMul,
+                        Some(float),
+                        Some(id),
+                        vec![Operand::IdRef(cid as Word)],
+                    ));
+                    id
+                    //                   b.f_mul(float, None, cid, cid).unwrap()
                 }
                 Op::Sqrt => {
-                    let cid = values[k.args[0] as usize];
-                    b.ext_inst(
-                        float,
-                        None,
-                        glsl,
-                        spirv::GlslStd450Op::Sqrt as u32,
-                        vec![Operand::IdRef(cid as Word)],
-                    )
-                    .unwrap()
+                    let cid = values[k.args[0] as usize] + offset;
+                    dbg!(cid);
+                    id += 1;
+                    block.instructions.push(Instruction::new(
+                        spirv::Op::ExtInst,
+                        Some(float),
+                        Some(id),
+                        vec![
+                            Operand::IdRef(glsl450_id),
+                            Operand::LiteralExtInstInteger(spirv::GlslStd450Op::Sqrt as u32),
+                            Operand::IdRef(cid as Word),
+                        ],
+                    ));
+                    id
                 }
                 Op::Abs => {
-                    let cid = values[k.args[0] as usize];
-                    b.ext_inst(
-                        float,
-                        None,
-                        glsl,
-                        spirv::GlslStd450Op::FAbs as u32,
-                        vec![Operand::IdRef(cid as Word)],
-                    )
-                    .unwrap()
+                    let cid = values[k.args[0] as usize] + offset;
+                    dbg!(cid);
+                    id += 1;
+                    block.instructions.push(Instruction::new(
+                        spirv::Op::ExtInst,
+                        Some(float),
+                        Some(id),
+                        vec![
+                            Operand::IdRef(glsl450_id),
+                            Operand::LiteralExtInstInteger(spirv::GlslStd450Op::FAbs as u32),
+                            Operand::IdRef(cid as Word),
+                        ],
+                    ));
+                    id
                 }
                 Op::Neg => {
-                    let cid = values[k.args[0] as usize];
-                    b.f_negate(float, None, cid).unwrap()
+                    let cid = values[k.args[0] as usize] + offset;
+                    dbg!(cid);
+                    id += 1;
+                    block.instructions.push(Instruction::new(
+                        spirv::Op::FNegate,
+                        Some(float),
+                        Some(id),
+                        vec![Operand::IdRef(cid as Word)],
+                    ));
+                    id
                 }
                 Op::Sin => {
-                    let cid = values[k.args[0] as usize];
-                    b.ext_inst(
-                        float,
-                        None,
-                        glsl,
-                        GlslStd450Op::Sin as u32,
-                        vec![Operand::IdRef(cid as Word)],
-                    )
-                    .unwrap()
+                    let cid = values[k.args[0] as usize] + offset;
+                    dbg!(cid);
+                    id += 1;
+                    block.instructions.push(Instruction::new(
+                        spirv::Op::ExtInst,
+                        Some(float),
+                        Some(id),
+                        vec![
+                            Operand::IdRef(glsl450_id),
+                            Operand::LiteralExtInstInteger(spirv::GlslStd450Op::Sin as u32),
+                            Operand::IdRef(cid as Word),
+                        ],
+                    ));
+                    id
                 }
                 Op::Cos => {
-                    let cid = values[k.args[0] as usize];
-                    b.ext_inst(
-                        float,
-                        None,
-                        glsl,
-                        GlslStd450Op::Cos as u32,
-                        vec![Operand::IdRef(cid as Word)],
-                    )
-                    .unwrap()
+                    let cid = values[k.args[0] as usize] + offset;
+                    dbg!(cid);
+                    id += 1;
+                    block.instructions.push(Instruction::new(
+                        spirv::Op::ExtInst,
+                        Some(float),
+                        Some(id),
+                        vec![
+                            Operand::IdRef(glsl450_id),
+                            Operand::LiteralExtInstInteger(spirv::GlslStd450Op::Cos as u32),
+                            Operand::IdRef(cid as Word),
+                        ],
+                    ));
+                    id
                 }
                 Op::Tan => {
-                    let cid = values[k.args[0] as usize];
-                    b.ext_inst(
-                        float,
-                        None,
-                        glsl,
-                        GlslStd450Op::Tan as u32,
-                        vec![Operand::IdRef(cid as Word)],
-                    )
-                    .unwrap()
+                    let cid = values[k.args[0] as usize] + offset;
+                    dbg!(cid);
+                    id += 1;
+                    block.instructions.push(Instruction::new(
+                        spirv::Op::ExtInst,
+                        Some(float),
+                        Some(id),
+                        vec![
+                            Operand::IdRef(glsl450_id),
+                            Operand::LiteralExtInstInteger(spirv::GlslStd450Op::Tan as u32),
+                            Operand::IdRef(cid as Word),
+                        ],
+                    ));
+                    id
                 }
                 Op::ASin => {
-                    let cid = values[k.args[0] as usize];
-                    b.ext_inst(
-                        float,
-                        None,
-                        glsl,
-                        GlslStd450Op::Asin as u32,
-                        vec![Operand::IdRef(cid as Word)],
-                    )
-                    .unwrap()
+                    let cid = values[k.args[0] as usize] + offset;
+                    dbg!(cid);
+                    id += 1;
+                    block.instructions.push(Instruction::new(
+                        spirv::Op::ExtInst,
+                        Some(float),
+                        Some(id),
+                        vec![
+                            Operand::IdRef(glsl450_id),
+                            Operand::LiteralExtInstInteger(spirv::GlslStd450Op::Asin as u32),
+                            Operand::IdRef(cid as Word),
+                        ],
+                    ));
+                    id
                 }
                 Op::ACos => {
-                    let cid = values[k.args[0] as usize];
-                    b.ext_inst(
-                        float,
-                        None,
-                        glsl,
-                        GlslStd450Op::Acos as u32,
-                        vec![Operand::IdRef(cid as Word)],
-                    )
-                    .unwrap()
+                    let cid = values[k.args[0] as usize] + offset;
+                    dbg!(cid);
+                    id += 1;
+                    block.instructions.push(Instruction::new(
+                        spirv::Op::ExtInst,
+                        Some(float),
+                        Some(id),
+                        vec![
+                            Operand::IdRef(glsl450_id),
+                            Operand::LiteralExtInstInteger(spirv::GlslStd450Op::Acos as u32),
+                            Operand::IdRef(cid as Word),
+                        ],
+                    ));
+                    id
                 }
                 Op::ATan => {
-                    let cid = values[k.args[0] as usize];
-                    b.ext_inst(
-                        float,
-                        None,
-                        glsl,
-                        GlslStd450Op::Atan as u32,
-                        vec![Operand::IdRef(cid as Word)],
-                    )
-                    .unwrap()
+                    let cid = values[k.args[0] as usize] + offset;
+                    dbg!(cid);
+                    id += 1;
+                    block.instructions.push(Instruction::new(
+                        spirv::Op::ExtInst,
+                        Some(float),
+                        Some(id),
+                        vec![
+                            Operand::IdRef(glsl450_id),
+                            Operand::LiteralExtInstInteger(spirv::GlslStd450Op::Atan as u32),
+                            Operand::IdRef(cid as Word),
+                        ],
+                    ));
+                    id
                 }
                 Op::Log => {
-                    let cid = values[k.args[0] as usize];
-                    b.ext_inst(
-                        float,
-                        None,
-                        glsl,
-                        GlslStd450Op::Log as u32,
-                        vec![Operand::IdRef(cid as Word)],
-                    )
-                    .unwrap()
+                    let cid = values[k.args[0] as usize] + offset;
+                    dbg!(cid);
+                    id += 1;
+                    block.instructions.push(Instruction::new(
+                        spirv::Op::ExtInst,
+                        Some(float),
+                        Some(id),
+                        vec![
+                            Operand::IdRef(glsl450_id),
+                            Operand::LiteralExtInstInteger(spirv::GlslStd450Op::Log as u32),
+                            Operand::IdRef(cid as Word),
+                        ],
+                    ));
+                    id
                 }
                 Op::Exp => {
-                    let cid = values[k.args[0] as usize];
-                    b.ext_inst(
-                        float,
-                        None,
-                        glsl,
-                        GlslStd450Op::Exp as u32,
-                        vec![Operand::IdRef(cid as Word)],
-                    )
-                    .unwrap()
+                    let cid = values[k.args[0] as usize] + offset;
+                    dbg!(cid);
+                    id += 1;
+                    block.instructions.push(Instruction::new(
+                        spirv::Op::ExtInst,
+                        Some(float),
+                        Some(id),
+                        vec![
+                            Operand::IdRef(glsl450_id),
+                            Operand::LiteralExtInstInteger(spirv::GlslStd450Op::Exp as u32),
+                            Operand::IdRef(cid as Word),
+                        ],
+                    ));
+                    id
                 }
                 Op::Add => {
-                    let cid = values[k.args[0] as usize];
-                    let cid2 = values[k.args[1] as usize];
-                    b.f_add(float, None, cid, cid2).unwrap()
+                    let cid = values[k.args[0] as usize] + offset;
+                    dbg!(cid);
+                    let cid2 = values[k.args[1] as usize] + offset;
+                    dbg!(cid2);
+
+                    id += 1;
+                    block.instructions.push(Instruction::new(
+                        spirv::Op::FAdd,
+                        Some(float),
+                        Some(id),
+                        vec![Operand::IdRef(cid as Word), Operand::IdRef(cid2 as Word)],
+                    ));
+                    id
                 }
                 Op::Mul => {
-                    let cid = values[k.args[0] as usize];
-                    let cid2 = values[k.args[1] as usize];
-                    b.f_mul(float, None, cid, cid2).unwrap()
+                    let cid = values[k.args[0] as usize] + offset;
+                    dbg!(cid);
+                    let cid2 = values[k.args[1] as usize] + offset;
+                    dbg!(cid2);
+
+                    id += 1;
+                    block.instructions.push(Instruction::new(
+                        spirv::Op::FMul,
+                        Some(float),
+                        Some(id),
+                        vec![Operand::IdRef(cid as Word), Operand::IdRef(cid2 as Word)],
+                    ));
+                    id
                 }
                 Op::Min => {
-                    let cid = values[k.args[0] as usize];
-                    let cid2 = values[k.args[1] as usize];
-                    b.ext_inst(
-                        float,
-                        None,
-                        glsl,
-                        GlslStd450Op::FMin as u32,
-                        vec![Operand::IdRef(cid), Operand::IdRef(cid2)],
-                    )
-                    .unwrap()
+                    let cid = values[k.args[0] as usize] + offset;
+                    dbg!(cid);
+                    let cid2 = values[k.args[1] as usize] + offset;
+                    dbg!(cid2);
+
+                    id += 1;
+                    block.instructions.push(Instruction::new(
+                        spirv::Op::ExtInst,
+                        Some(float),
+                        Some(id),
+                        vec![
+                            Operand::IdRef(glsl450_id),
+                            Operand::LiteralExtInstInteger(spirv::GlslStd450Op::FMin as u32),
+                            Operand::IdRef(cid as Word),
+                            Operand::IdRef(cid2 as Word),
+                        ],
+                    ));
+                    id
                 }
                 Op::Max => {
-                    let cid = values[k.args[0] as usize];
-                    let cid2 = values[k.args[1] as usize];
-                    b.ext_inst(
-                        float,
-                        None,
-                        glsl,
-                        GlslStd450Op::FMax as u32,
-                        vec![Operand::IdRef(cid), Operand::IdRef(cid2)],
-                    )
-                    .unwrap()
+                    let cid = values[k.args[0] as usize] + offset;
+                    dbg!(cid);
+                    let cid2 = values[k.args[1] as usize] + offset;
+                    dbg!(cid2);
+                    id += 1;
+                    block.instructions.push(Instruction::new(
+                        spirv::Op::ExtInst,
+                        Some(float),
+                        Some(id),
+                        vec![
+                            Operand::IdRef(glsl450_id),
+                            Operand::LiteralExtInstInteger(spirv::GlslStd450Op::FMax as u32),
+                            Operand::IdRef(cid as Word),
+                            Operand::IdRef(cid2 as Word),
+                        ],
+                    ));
+                    id
                 }
                 Op::Sub => {
-                    let cid = values[k.args[0] as usize];
-                    let cid2 = values[k.args[1] as usize];
-                    b.f_sub(float, None, cid, cid2).unwrap()
+                    let cid = values[k.args[0] as usize] + offset;
+                    dbg!(cid);
+                    let cid2 = values[k.args[1] as usize] + offset;
+                    dbg!(cid2);
+                    id += 1;
+                    block.instructions.push(Instruction::new(
+                        spirv::Op::FSub,
+                        Some(float),
+                        Some(id),
+                        vec![Operand::IdRef(cid as Word), Operand::IdRef(cid2 as Word)],
+                    ));
+                    id
                 }
                 Op::Div => {
-                    let cid = values[k.args[0] as usize];
-                    let cid2 = values[k.args[1] as usize];
-                    b.f_div(float, None, cid, cid2).unwrap()
+                    let cid = values[k.args[0] as usize] + offset;
+                    dbg!(cid);
+                    let cid2 = values[k.args[1] as usize] + offset;
+                    dbg!(cid2);
+                    id += 1;
+                    block.instructions.push(Instruction::new(
+                        spirv::Op::FDiv,
+                        Some(float),
+                        Some(id),
+                        vec![Operand::IdRef(cid as Word), Operand::IdRef(cid2 as Word)],
+                    ));
+                    id
                 }
                 Op::ATan2 => {
-                    let cid = values[k.args[0] as usize];
-                    let cid2 = values[k.args[1] as usize];
-                    b.ext_inst(
-                        float,
-                        None,
-                        glsl,
-                        GlslStd450Op::Atan2 as u32,
-                        vec![Operand::IdRef(cid), Operand::IdRef(cid2)],
-                    )
-                    .unwrap()
+                    let cid = values[k.args[0] as usize] + offset;
+                    dbg!(cid);
+                    let cid2 = values[k.args[1] as usize] + offset;
+                    dbg!(cid2);
+
+                    id += 1;
+                    block.instructions.push(Instruction::new(
+                        spirv::Op::ExtInst,
+                        Some(float),
+                        Some(id),
+                        vec![
+                            Operand::IdRef(glsl450_id),
+                            Operand::LiteralExtInstInteger(spirv::GlslStd450Op::Atan2 as u32),
+                            Operand::IdRef(cid as Word),
+                            Operand::IdRef(cid2 as Word),
+                        ],
+                    ));
+                    id
                 }
                 Op::Mod => {
-                    let cid = values[k.args[0] as usize];
-                    let cid2 = values[k.args[1] as usize];
-                    b.f_mod(float, None, cid, cid2).unwrap()
+                    let cid = values[k.args[0] as usize] + offset;
+                    let cid2 = values[k.args[1] as usize] + offset;
+                    dbg!(cid);
+                    id += 1;
+                    dbg!(cid2);
+                    block.instructions.push(Instruction::new(
+                        spirv::Op::FMod,
+                        Some(float),
+                        Some(id),
+                        vec![Operand::IdRef(cid as Word), Operand::IdRef(cid2 as Word)],
+                    ));
+                    id
                 }
                 Op::NANFILL => {
-                    let cid = values[k.args[0] as usize];
-                    let is_nan = b.is_nan(bool, None, cid).unwrap();
+                    let cid = values[k.args[0] as usize] + offset;
+                    dbg!(cid);
+                    id += 1;
 
-                    // result = isnan(x) ? fill : x
-                    b.select(
-                        float,
-                        None,
-                        is_nan,
-                        values[k.args[1] as usize] as u32,
-                        cid as u32,
-                    )
-                    .unwrap()
+                    block.instructions.push(Instruction::new(
+                        spirv::Op::IsNan,
+                        Some(bool),
+                        Some(id),
+                        vec![Operand::IdRef(cid as Word)],
+                    ));
+                    let lid = id;
+                    id += 1;
+                    block.instructions.push(Instruction::new(
+                        spirv::Op::Select,
+                        Some(float),
+                        Some(id),
+                        vec![
+                            Operand::IdRef(lid as Word),
+                            Operand::IdRef(values[k.args[1] as usize] + offset as Word),
+                            Operand::IdRef(cid as Word),
+                        ],
+                    ));
+                    dbg!(values[k.args[1] as usize] + offset);
+
+                    id
                 }
                 //Compare,
                 //Recip,
                 //Var, VAR WILL BE SIMULATED WITH CONST.
-                Op::Const => b.constant_bit32(float, k.args[0] as u32),
+                Op::Const => {
+                    id += 1;
+                    md.types_global_values.push(Instruction::new(
+                        spirv::Op::Constant,
+                        Some(float),
+                        Some(id),
+                        vec![Operand::LiteralBit32(k.args[0])],
+                    ));
+                    dbg!(k.args[1] + offset);
+                    id
+                } //b.constant_bit32(float, k.args[0] + offset as u32),
                 Op::Pow => {
-                    let cid = values[k.args[0] as usize];
-                    let cid2 = values[k.args[1] as usize];
-                    b.ext_inst(
-                        float,
-                        None,
-                        glsl,
-                        GlslStd450Op::Pow as u32,
-                        vec![Operand::IdRef(cid), Operand::IdRef(cid2)],
-                    )
-                    .unwrap()
+                    let cid = values[k.args[0] as usize] + offset;
+                    let cid2 = values[k.args[1] as usize] + offset;
+                    dbg!(cid);
+                    id += 1;
+                    dbg!(cid2);
+                    block.instructions.push(Instruction::new(
+                        spirv::Op::ExtInst,
+                        Some(float),
+                        Some(id),
+                        vec![
+                            Operand::IdRef(glsl450_id),
+                            Operand::LiteralExtInstInteger(spirv::GlslStd450Op::Pow as u32),
+                            Operand::IdRef(cid as Word),
+                            Operand::IdRef(cid2 as Word),
+                        ],
+                    ));
+                    id
                 }
-                Op::X => x,
-                Op::Y => y,
-                Op::Z => z,
-            };
-            values[i] = id;
+                Op::X => id,
+                Op::Y => id,
+                Op::Z => id,
+            } as u32;
+
+            match k.op {
+                Op::X => {
+                    values[i] = x;
+                    println!("X, thus value[{}] should be:{}, is {}", i, x, values[i]);
+                }
+                Op::Y => {
+                    values[i] = y;
+                    println!("Y, thus value[{}] should be :{} is {}", i, y, values[i]);
+                }
+                Op::Z => {
+                    values[i] = z;
+                    println!("Z, thus value[{}] should be :{} is {}", i, z, values[i]);
+                }
+                _ => {
+                    values[i] = id;
+                    println!(
+                        "{:?}, thus value[{}] should be :{} is {}",
+                        k.op, i, id, values[i]
+                    );
+                }
+            }
+            if block.instructions.len() > 0 {
+                println!(
+                    "The instruction added : {}",
+                    block.instructions[block.instructions.len() - 1].disassemble()
+                );
+            }
+            dbg!(&values);
+
+            //values[i] = id;
         }
-        b.ret_value(values[values.len() - 1]).unwrap();
-        b.end_function().unwrap();
-        let module = b.module();
-        let code = module.assemble();
-        return code;
+        dbg!(&values);
+        block.instructions.push(Instruction::new(
+            spirv::Op::ReturnValue,
+            None,
+            None,
+            vec![Operand::IdRef((values[values.len() - 1]) as u32)],
+        ));
+        func.blocks.push(block);
+        md.header.as_mut().unwrap().bound = values.iter().max().unwrap() + 1;
+        // return md;
     }
 }

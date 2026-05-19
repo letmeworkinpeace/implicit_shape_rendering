@@ -15,6 +15,7 @@ ash = "0.38.0"
 ash-window = "0.13.0"
 raw-window-handle = "0.6.2"
 rspirv = "0.13.0"
+shaderc = { version = "0.10.1", features = ["build-from-source", "prefer-static-linking"] }
 smallvec = "1.15.1"
 winit = "0.30.13"
 [[bench]]
