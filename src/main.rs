@@ -1,31 +1,73 @@
+use ash::vk::PushConstantsInfoKHR;
 use rspirv::{
     binary::{Assemble, Disassemble},
     dr::Operand,
 };
 use shaderc::ShaderKind;
-use std::{fs::File, io::Write, path::Path, process::id};
+use std::{
+    fs::File,
+    io::{Read, Write},
+    path::Path,
+    process::id,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 use winit::{
     self,
     application::ApplicationHandler,
     dpi::{LogicalSize, Size},
-    event::WindowEvent,
+    event::{DeviceEvent, ElementState, WindowEvent},
     event_loop::ActiveEventLoop,
+    keyboard::{KeyCode, PhysicalKey},
     window::{Window, WindowAttributes, WindowId},
 };
 
-use crate::DAG::Parser;
+use crate::{DAG::Parser, camera::Camera, vulkan::PushConstants};
 
 mod DAG;
+mod camera;
 mod shader;
 mod vulkan;
-
-#[derive(Default)]
 struct App {
     vk: Option<vulkan::VulkanBackend>,
     window: Option<Window>,
+    camera: Camera,
+    last_ts: Instant,
+    mouse_captured: bool,
+    fs: Vec<u8>,
+    state: Arc<Mutex<SharedState>>,
     pub width: u32,
     pub height: u32,
 }
+impl App {
+    pub fn new(width: u32, height: u32, state: Arc<Mutex<SharedState>>) -> Self {
+        let mut fs = std::fs::read("./frag.spv").unwrap();
+        Self {
+            window: None,
+            vk: None,
+            width,
+            height,
+            fs,
+            camera: Camera::new(width as f32 / height as f32),
+            last_ts: Instant::now(),
+            mouse_captured: false,
+            state,
+        }
+    }
+    pub fn capture_mouse(&mut self, captured: bool) {
+        if let Some(w) = &self.window {
+            if captured {
+                let _ = w.set_cursor_grab(winit::window::CursorGrabMode::Confined);
+                w.set_cursor_visible(false);
+            } else {
+                let _ = w.set_cursor_grab(winit::window::CursorGrabMode::None);
+                w.set_cursor_visible(true);
+            }
+            self.mouse_captured = captured;
+        }
+    }
+}
+
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
@@ -47,16 +89,103 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested => {
                 event_loop.exit();
             }
-            WindowEvent::RedrawRequested => {
-                if let Some(vk) = &self.vk {
-                    unsafe {
-                        self.vk.as_mut().unwrap().draw_frame().unwrap();
+            WindowEvent::Resized(size) => unsafe {
+                if size.width == 0 || size.height == 0 {
+                    return;
+                }
+
+                self.vk.as_mut().unwrap().resize(size.width, size.height);
+                self.camera.aspect = size.width as f32 / size.height as f32;
+            },
+            WindowEvent::KeyboardInput { event: ke, .. } => {
+                let pressed = ke.state == ElementState::Pressed;
+                match ke.physical_key {
+                    PhysicalKey::Code(KeyCode::KeyW) => self.camera.mov_fwd = pressed,
+                    PhysicalKey::Code(KeyCode::KeyS) => self.camera.mov_bck = pressed,
+                    PhysicalKey::Code(KeyCode::KeyA) => self.camera.mov_lft = pressed,
+                    PhysicalKey::Code(KeyCode::KeyD) => self.camera.mov_rgt = pressed,
+                    PhysicalKey::Code(KeyCode::Space) => self.camera.mov_up = pressed,
+                    PhysicalKey::Code(KeyCode::ShiftLeft) => self.camera.mov_dn = pressed,
+
+                    PhysicalKey::Code(KeyCode::Escape) if pressed => {
+                        self.capture_mouse(false);
                     }
+                    _ => {}
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                ..
+            } => {
+                if !self.mouse_captured {
+                    self.capture_mouse(true);
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                let now = Instant::now();
+                let dt = now.duration_since(self.last_ts).as_secs_f32();
+                self.last_ts = now;
+                self.camera.update(dt);
+                let vp_inv = self.camera.view_proj_inv();
+                let pos = self.camera.position;
+                let (w, h) = if let Some(win) = &self.window {
+                    let s = win.inner_size();
+                    (s.width as f32, s.height as f32)
+                } else {
+                    (self.width as f32, self.height as f32)
+                };
+                let push = PushConstants {
+                    view_proj_inv: vp_inv.to_cols_array_2d(),
+                    camera_pos: pos.into(),
+                    _pad0: 0.0,
+                    resolution: [w, h],
+                    _pad1: [0.0, 0.0],
+                };
+
+                if let Ok(mut s) = self.state.try_lock() {
+                    if let Some(eq) = s.eqn.take() {
+                        let mut l2 = rspirv::dr::Loader::new();
+                        rspirv::binary::parse_bytes(&self.fs, &mut l2).unwrap();
+                        let mut module = l2.module();
+
+                        let mut parser = Parser::new(&eq);
+                        let _root = parser.parse().unwrap();
+                        parser.dag.inject_spirv(&mut module);
+
+                        println!("Injected!");
+
+                        unsafe {
+                            self.vk.as_mut().unwrap().reload_frag(module);
+                        }
+
+                        println!("Reloaded!")
+                    }
+                }
+
+                if let Some(vk) = &mut self.vk {
+                    unsafe {
+                        vk.draw_frame(&push).ok();
+                    }
+                }
+                if let Some(win) = &self.window {
+                    win.request_redraw();
                 }
 
                 //self.window.as_ref().unwrap().request_redraw();
             }
             _ => {}
+        }
+    }
+    fn device_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        device_id: winit::event::DeviceId,
+        event: winit::event::DeviceEvent,
+    ) {
+        if self.mouse_captured {
+            if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
+                self.camera.handle_mouse(dx, dy);
+            }
         }
     }
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
@@ -65,67 +194,32 @@ impl ApplicationHandler for App {
         }
     }
 }
+#[derive(Default)]
+pub struct SharedState {
+    pub eqn: Option<String>,
+}
 
 fn main() {
-    /*let eventloop = winit::event_loop::EventLoop::new().unwrap();
-        eventloop.set_control_flow(winit::event_loop::ControlFlow::Poll);
-        let mut app = App::default();
-        app.width = 720;
-        app.height = 1280;
-        eventloop.run_app(&mut app);
-    */
+    let state = Arc::new(Mutex::new(SharedState::default()));
+    let state_input = Arc::clone(&state);
 
-    let md = shader::shader2spirv(
-        r#"
-        #version 450
-
-        layout(location = 0) out vec4 out_color;
-
-        float frep(float x, float y, float z) {
-            return x+y+z;
+    std::thread::spawn(move || {
+        loop {
+            let mut input = String::new();
+            println!("enter equation:");
+            std::io::stdin().read_line(&mut input).unwrap();
+            let eq = input.trim().to_string();
+            state_input.lock().unwrap().eqn = Some(eq);
         }
+    });
 
-        vec3 palette(float t) {
-            return vec3(
-                0.5 + 0.5 * sin(t),
-                0.5 + 0.5 * sin(t + 2.094),
-                0.5 + 0.5 * sin(t + 4.188)
-            );
-        }
+    let eventloop = winit::event_loop::EventLoop::new().unwrap();
+    eventloop.set_control_flow(winit::event_loop::ControlFlow::Poll);
+    let mut app = App::new(720, 1280, state);
 
-        float checker(vec2 uv) {
-            ivec2 c = ivec2(floor(uv * 10.0));
-            return float((c.x + c.y) & 1);
-        }
+    eventloop.run_app(&mut app);
 
-        vec3 apply_lighting(vec3 color, vec2 uv) {
-            vec2 light_pos = vec2(0.7, 0.7);
-            float dist = length(uv - light_pos);
-
-            float intensity = 1.0 / (1.0 + dist * 8.0);
-
-            return color * intensity;
-        }
-
-        void main() {
-            vec2 uv = gl_FragCoord.xy / vec2(800.0, 600.0);
-
-            float mask = frep(uv.x,uv.y,1);
-
-            vec3 base = palette(uv.x * 8.0);
-
-            float chk = checker(uv);
-
-            vec3 color = mix(base, vec3(chk), 0.2);
-
-            color = apply_lighting(color, uv);
-
-            color *= mask;
-
-            out_color = vec4(color, 1.0);
-        }"#,
-        ShaderKind::Fragment,
-    );
+    /*
     let mut l2 = rspirv::dr::Loader::new();
     rspirv::binary::parse_words(md, &mut l2).unwrap();
     let mut module = l2.module();
@@ -158,7 +252,9 @@ fn main() {
         let mut words = module.assemble();
     */
 
-    let mut parser = Parser::new("nanfill(sin(x) + cos(y) + tan(z) + asin(x) + acos(y) , 0.0)");
+    let mut parser = Parser::new(
+        "nanfill((sin(x) + cos(y) + tan(z) + asin(x) + acos(y))^(sin(cos(tan((x*y*z)^(z^(z*y*z*x)))))) , 0.0)",
+    );
     let _root = parser.parse().unwrap();
     let s = parser.dag.inject_spirv(&mut module);
 
@@ -200,5 +296,5 @@ fn main() {
         Vec::from_raw_parts(ptr, len, cap)
     };
     f.write(&bytes[0..]).unwrap();
-    println!("{}", module.disassemble());*/
+    println!("{}", module.disassemble());*/*/
 }

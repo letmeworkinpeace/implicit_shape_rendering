@@ -97,7 +97,7 @@ impl<'a> Parser<'a> {
                 return Err(ParseError::MultipleDecimalPoints);
             } else if (b == b'e' || b == b'E') && seen_e {
                 return Err(ParseError::MultipleExponents);
-            } else if (b == b'+' || b == b'-') && (!seen_e || seen_esign) {
+            } else if (b == b'+' || b == b'-') && (!seen_e && seen_esign) {
                 return Err(ParseError::InvalidExponent);
             } else {
                 break;
@@ -170,12 +170,12 @@ impl<'a> Parser<'a> {
         // function call — expect '('
         self.skip_ws();
         if self.peek() != b'(' {
-            eprintln!(
-                "expected paren at pos={} byte={:?} ident was {:?}",
-                self.pos,
-                self.data.get(self.pos),
-                st
-            );
+            //e//println!(
+            //    "expected paren at pos={} byte={:?} ident was {:?}",
+            //    self.pos,
+            //    self.data.get(self.pos),
+            //    st
+            //);
             return Err(ParseError::ExpectedParen);
         }
         self.pos += 1; // consume '('
@@ -242,11 +242,11 @@ impl<'a> Parser<'a> {
             }
             b'a'..=b'z' | b'A'..=b'Z' => self.parse_ident(),
             _ => {
-                eprintln!(
-                    "unexpected byte at pos={} byte={:?}",
-                    self.pos,
-                    self.data.get(self.pos)
-                );
+                //e//println!(
+                //    "unexpected byte at pos={} byte={:?}",
+                //    self.pos,
+                //   self.data.get(self.pos)
+                //);
                 Err(ParseError::UnexpectedByte)
             }
         }
@@ -302,11 +302,11 @@ impl<'a> Parser<'a> {
         let id = self.expr_bp(0)?;
         self.skip_ws();
         if self.pos != self.data.len() {
-            eprintln!(
-                "trailing at pos={} byte={:?}",
-                self.pos,
-                self.data.get(self.pos)
-            );
+            //println!(
+            //    "trailing at pos={} byte={:?}",
+            //    self.pos,
+            //    self.data.get(self.pos)
+            //);
 
             return Err(ParseError::TrailingInput);
         }
@@ -466,31 +466,31 @@ impl DAG {
         let mut values: Vec<Word> = vec![0; self.nodes.len()];
         let offset = 0; //md.header.as_ref().unwrap().bound;
         //let mut id: u32 = md.header.as_ref().unwrap().bound; //offset;
-        dbg!(offset);
-        dbg!(id);
+        //dbg!(offset);
+        //dbg!(id);
 
         for (i, k) in self.nodes.iter().enumerate() {
-            println!("----------");
-            dbg!(i);
-            dbg!(k);
-            dbg!(id);
+            //println!("----------");
+            //dbg!(i);
+            //dbg!(k);
+            //dbg!(id);
             id = match k.op {
                 Op::Square => {
                     let cid = values[k.args[0] as usize] + offset;
-                    dbg!(cid);
+                    //dbg!(cid);
                     id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::FMul,
                         Some(float),
                         Some(id),
-                        vec![Operand::IdRef(cid as Word)],
+                        vec![Operand::IdRef(cid as Word), Operand::IdRef(cid as Word)],
                     ));
                     id
                     //                   b.f_mul(float, None, cid, cid).unwrap()
                 }
                 Op::Sqrt => {
                     let cid = values[k.args[0] as usize] + offset;
-                    dbg!(cid);
+                    //dbg!(cid);
                     id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::ExtInst,
@@ -506,7 +506,7 @@ impl DAG {
                 }
                 Op::Abs => {
                     let cid = values[k.args[0] as usize] + offset;
-                    dbg!(cid);
+                    //dbg!(cid);
                     id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::ExtInst,
@@ -522,7 +522,7 @@ impl DAG {
                 }
                 Op::Neg => {
                     let cid = values[k.args[0] as usize] + offset;
-                    dbg!(cid);
+                    //dbg!(cid);
                     id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::FNegate,
@@ -534,7 +534,7 @@ impl DAG {
                 }
                 Op::Sin => {
                     let cid = values[k.args[0] as usize] + offset;
-                    dbg!(cid);
+                    //dbg!(cid);
                     id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::ExtInst,
@@ -550,7 +550,7 @@ impl DAG {
                 }
                 Op::Cos => {
                     let cid = values[k.args[0] as usize] + offset;
-                    dbg!(cid);
+                    //dbg!(cid);
                     id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::ExtInst,
@@ -566,7 +566,7 @@ impl DAG {
                 }
                 Op::Tan => {
                     let cid = values[k.args[0] as usize] + offset;
-                    dbg!(cid);
+                    //dbg!(cid);
                     id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::ExtInst,
@@ -582,7 +582,7 @@ impl DAG {
                 }
                 Op::ASin => {
                     let cid = values[k.args[0] as usize] + offset;
-                    dbg!(cid);
+                    //dbg!(cid);
                     id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::ExtInst,
@@ -598,7 +598,7 @@ impl DAG {
                 }
                 Op::ACos => {
                     let cid = values[k.args[0] as usize] + offset;
-                    dbg!(cid);
+                    //dbg!(cid);
                     id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::ExtInst,
@@ -614,7 +614,7 @@ impl DAG {
                 }
                 Op::ATan => {
                     let cid = values[k.args[0] as usize] + offset;
-                    dbg!(cid);
+                    //dbg!(cid);
                     id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::ExtInst,
@@ -630,7 +630,7 @@ impl DAG {
                 }
                 Op::Log => {
                     let cid = values[k.args[0] as usize] + offset;
-                    dbg!(cid);
+                    //dbg!(cid);
                     id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::ExtInst,
@@ -646,7 +646,7 @@ impl DAG {
                 }
                 Op::Exp => {
                     let cid = values[k.args[0] as usize] + offset;
-                    dbg!(cid);
+                    //dbg!(cid);
                     id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::ExtInst,
@@ -662,9 +662,9 @@ impl DAG {
                 }
                 Op::Add => {
                     let cid = values[k.args[0] as usize] + offset;
-                    dbg!(cid);
+                    //dbg!(cid);
                     let cid2 = values[k.args[1] as usize] + offset;
-                    dbg!(cid2);
+                    //dbg!(cid2);
 
                     id += 1;
                     block.instructions.push(Instruction::new(
@@ -677,9 +677,9 @@ impl DAG {
                 }
                 Op::Mul => {
                     let cid = values[k.args[0] as usize] + offset;
-                    dbg!(cid);
+                    //dbg!(cid);
                     let cid2 = values[k.args[1] as usize] + offset;
-                    dbg!(cid2);
+                    //dbg!(cid2);
 
                     id += 1;
                     block.instructions.push(Instruction::new(
@@ -692,9 +692,9 @@ impl DAG {
                 }
                 Op::Min => {
                     let cid = values[k.args[0] as usize] + offset;
-                    dbg!(cid);
+                    //dbg!(cid);
                     let cid2 = values[k.args[1] as usize] + offset;
-                    dbg!(cid2);
+                    //dbg!(cid2);
 
                     id += 1;
                     block.instructions.push(Instruction::new(
@@ -712,9 +712,9 @@ impl DAG {
                 }
                 Op::Max => {
                     let cid = values[k.args[0] as usize] + offset;
-                    dbg!(cid);
+                    //dbg!(cid);
                     let cid2 = values[k.args[1] as usize] + offset;
-                    dbg!(cid2);
+                    //dbg!(cid2);
                     id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::ExtInst,
@@ -731,9 +731,9 @@ impl DAG {
                 }
                 Op::Sub => {
                     let cid = values[k.args[0] as usize] + offset;
-                    dbg!(cid);
+                    //dbg!(cid);
                     let cid2 = values[k.args[1] as usize] + offset;
-                    dbg!(cid2);
+                    //dbg!(cid2);
                     id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::FSub,
@@ -745,9 +745,9 @@ impl DAG {
                 }
                 Op::Div => {
                     let cid = values[k.args[0] as usize] + offset;
-                    dbg!(cid);
+                    //dbg!(cid);
                     let cid2 = values[k.args[1] as usize] + offset;
-                    dbg!(cid2);
+                    //dbg!(cid2);
                     id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::FDiv,
@@ -759,9 +759,9 @@ impl DAG {
                 }
                 Op::ATan2 => {
                     let cid = values[k.args[0] as usize] + offset;
-                    dbg!(cid);
+                    //dbg!(cid);
                     let cid2 = values[k.args[1] as usize] + offset;
-                    dbg!(cid2);
+                    //dbg!(cid2);
 
                     id += 1;
                     block.instructions.push(Instruction::new(
@@ -780,9 +780,9 @@ impl DAG {
                 Op::Mod => {
                     let cid = values[k.args[0] as usize] + offset;
                     let cid2 = values[k.args[1] as usize] + offset;
-                    dbg!(cid);
+                    //dbg!(cid);
                     id += 1;
-                    dbg!(cid2);
+                    //dbg!(cid2);
                     block.instructions.push(Instruction::new(
                         spirv::Op::FMod,
                         Some(float),
@@ -793,7 +793,7 @@ impl DAG {
                 }
                 Op::NANFILL => {
                     let cid = values[k.args[0] as usize] + offset;
-                    dbg!(cid);
+                    //dbg!(cid);
                     id += 1;
 
                     block.instructions.push(Instruction::new(
@@ -814,7 +814,7 @@ impl DAG {
                             Operand::IdRef(cid as Word),
                         ],
                     ));
-                    dbg!(values[k.args[1] as usize] + offset);
+                    //dbg!(values[k.args[1] as usize] + offset);
 
                     id
                 }
@@ -829,15 +829,15 @@ impl DAG {
                         Some(id),
                         vec![Operand::LiteralBit32(k.args[0])],
                     ));
-                    dbg!(k.args[1] + offset);
+                    //dbg!(k.args[1] + offset);
                     id
                 } //b.constant_bit32(float, k.args[0] + offset as u32),
                 Op::Pow => {
                     let cid = values[k.args[0] as usize] + offset;
                     let cid2 = values[k.args[1] as usize] + offset;
-                    dbg!(cid);
+                    //dbg!(cid);
                     id += 1;
-                    dbg!(cid2);
+                    //dbg!(cid2);
                     block.instructions.push(Instruction::new(
                         spirv::Op::ExtInst,
                         Some(float),
@@ -859,35 +859,35 @@ impl DAG {
             match k.op {
                 Op::X => {
                     values[i] = x;
-                    println!("X, thus value[{}] should be:{}, is {}", i, x, values[i]);
+                    //println!("X, thus value[{}] should be:{}, is {}", i, x, values[i]);
                 }
                 Op::Y => {
                     values[i] = y;
-                    println!("Y, thus value[{}] should be :{} is {}", i, y, values[i]);
+                    //println!("Y, thus value[{}] should be :{} is {}", i, y, values[i]);
                 }
                 Op::Z => {
                     values[i] = z;
-                    println!("Z, thus value[{}] should be :{} is {}", i, z, values[i]);
+                    //println!("Z, thus value[{}] should be :{} is {}", i, z, values[i]);
                 }
                 _ => {
                     values[i] = id;
-                    println!(
-                        "{:?}, thus value[{}] should be :{} is {}",
-                        k.op, i, id, values[i]
-                    );
+                    //println!(
+                    //    "{:?}, thus value[{}] should be :{} is {}",
+                    //    k.op, i, id, values[i]
+                    //);
                 }
             }
             if block.instructions.len() > 0 {
-                println!(
-                    "The instruction added : {}",
-                    block.instructions[block.instructions.len() - 1].disassemble()
-                );
+                //println!(
+                //    "The instruction added : {}",
+                //    block.instructions[block.instructions.len() - 1].disassemble()
+                //);
             }
-            dbg!(&values);
+            //dbg!(&values);
 
             //values[i] = id;
         }
-        dbg!(&values);
+        //dbg!(&values);
         block.instructions.push(Instruction::new(
             spirv::Op::ReturnValue,
             None,

@@ -10,12 +10,23 @@ use ash::{
     },
 };
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+use rspirv::{binary::Assemble, dr::Module};
 use winit::window::Window;
 const FRAMES_IN_FLIGHT: usize = 2;
+
+#[repr(C)]
+pub struct PushConstants {
+    pub view_proj_inv: [[f32; 4]; 4],
+    pub camera_pos: [f32; 3],
+    pub _pad0: f32,
+    pub resolution: [f32; 2],
+    pub _pad1: [f32; 2],
+}
 
 pub struct VulkanBackend {
     entry: ash::Entry,
     image_available_semaphore: Vec<Semaphore>,
+    physical_device: ash::vk::PhysicalDevice,
     in_flight_fence: Vec<Fence>,
     command_buffer: Vec<Vec<CommandBuffer>>,
     command_pool: CommandPool,
@@ -36,6 +47,8 @@ pub struct VulkanBackend {
     swapchain_format: vk::Format,
     swapchain_extent: vk::Extent2D,
     swapchain_imageview: Vec<vk::ImageView>,
+    pipeline_layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
     current_frame: u32,
 }
 
@@ -267,54 +280,6 @@ impl VulkanBackend {
                 }
             })
             .collect::<Vec<ImageView>>();
-        /*
-        let phys_devs = unsafe { instance.enumerate_physical_devices().unwrap() };
-        let (physical_device, physical_device_properties) = {
-            let mut chosen = None;
-            for p in phys_devs {
-                let properties = unsafe { instance.get_physical_device_properties(p) };
-                if (properties.device_type == vk::PhysicalDeviceType::DISCRETE_GPU
-                    || properties.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU)
-                {
-                    chosen = Some((p, properties));
-                }
-            }
-            chosen.unwrap()
-        };
-                let queuefamilyproperties =
-                    unsafe { instance.get_physical_device_queue_family_properties(physical_device) };
-                dbg!(&queuefamilyproperties);
-                let qfamindex = {
-                    let mut found_graphics_q_index = None;
-                    for (index, qfam) in queuefamilyproperties.iter().enumerate() {
-                        if qfam.queue_count > 0
-                            && qfam.queue_flags.contains(vk::QueueFlags::GRAPHICS)
-                            && surface_loader.get
-                        {
-                            found_graphics_q_index = Some(index as u32);
-                        }
-                    }
-                    found_graphics_q_index.unwrap()
-                };
-                let priorities = [1.0f32];
-                let queue_infos = [vk::DeviceQueueCreateInfo {
-                    queue_family_index: qfamindex,
-                    p_queue_priorities: &priorities[0],
-                    ..Default::default()
-                }];
-                let device_create_info = vk::DeviceCreateInfo {
-                    p_queue_create_infos: &queue_infos[0],
-                    queue_create_info_count: queue_infos.len() as u32,
-                    ..Default::default()
-                };
-                let logical_device = unsafe {
-                    instance
-                        .create_device(physical_device, &device_create_info, None)
-                        .unwrap()
-                };
-                let graphics_queue = unsafe { logical_device.get_device_queue(qfamindex, 0) };
-        */
-
         let pool_create_info = vk::CommandPoolCreateInfo::default()
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
             .queue_family_index(graphics_queue_family.unwrap());
@@ -363,6 +328,79 @@ impl VulkanBackend {
             };
             command_buffer.push(cmd);
         }
+        let vert_bytes = std::fs::read("vert.spv").unwrap();
+        let frag_bytes = std::fs::read("frag.spv").unwrap();
+        let vert_module = create_shader_module(&logical_device, &vert_bytes);
+        let frag_module = create_shader_module(&logical_device, &frag_bytes);
+
+        let push_constant_range = vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+            .offset(0)
+            .size(std::mem::size_of::<PushConstants>() as u32);
+        let push_ranges = [push_constant_range];
+
+        let pipeline_layout_info =
+            vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push_ranges);
+        let pipeline_layout = unsafe {
+            logical_device
+                .create_pipeline_layout(&pipeline_layout_info, None)
+                .unwrap()
+        };
+        let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic_state =
+            vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+
+        let en = CString::new("main").unwrap();
+        let shader_stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .module(vert_module)
+                .name(&en)
+                .stage(vk::ShaderStageFlags::VERTEX),
+            vk::PipelineShaderStageCreateInfo::default()
+                .module(frag_module)
+                .name(&en)
+                .stage(vk::ShaderStageFlags::FRAGMENT),
+        ];
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let input_assembly = (vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST));
+        let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .line_width(1.0)
+            .cull_mode(vk::CullModeFlags::BACK)
+            .front_face(vk::FrontFace::CLOCKWISE);
+
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let color_attachment = vk::PipelineColorBlendAttachmentState::default()
+            .color_write_mask(vk::ColorComponentFlags::RGBA);
+        let color_attachments = [color_attachment];
+        let color_blend =
+            vk::PipelineColorBlendStateCreateInfo::default().attachments(&color_attachments);
+
+        let color_formats = [surface_format.format];
+        let mut rendering_info =
+            vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&color_formats);
+        let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&shader_stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .rasterization_state(&rasterizer)
+            .multisample_state(&multisample)
+            .color_blend_state(&color_blend)
+            .dynamic_state(&dynamic_state)
+            .viewport_state(&viewport_state)
+            .layout(pipeline_layout)
+            .push_next(&mut rendering_info);
+        let pipeline = unsafe {
+            logical_device
+                .create_graphics_pipelines(vk::PipelineCache::null(), &[pipeline_info], None)
+                .unwrap()[0]
+        };
+
         VulkanBackend {
             in_flight_fence,
             current_frame: 0,
@@ -370,6 +408,9 @@ impl VulkanBackend {
             command_buffer,
             command_pool,
             entry,
+            pipeline,
+            pipeline_layout,
+            physical_device: physical_device.unwrap(),
             swapchain_imageview,
             instance,
             debug_utils_loader,
@@ -389,7 +430,81 @@ impl VulkanBackend {
             swapchain_extent: extent,
         }
     }
-    pub unsafe fn draw_frame(&mut self) -> Result<(), ()> {
+    pub unsafe fn resize(&mut self, width: u32, height: u32) {
+        self.logical_device.device_wait_idle().unwrap();
+        for view in &self.swapchain_imageview {
+            self.logical_device.destroy_image_view(*view, None);
+        }
+        let surface_caps = self
+            .surface_loader
+            .get_physical_device_surface_capabilities(self.physical_device, self.surface)
+            .unwrap();
+        let extent = match surface_caps.current_extent.width {
+            u32::MAX => vk::Extent2D { width, height },
+            _ => surface_caps.current_extent,
+        };
+        let queue_family_indices = [self.graphics_queue_family, self.present_queue_family];
+        let sharing_mode = if self.graphics_queue_family != self.present_queue_family {
+            vk::SharingMode::CONCURRENT
+        } else {
+            vk::SharingMode::EXCLUSIVE
+        };
+        let swapchain_info = vk::SwapchainCreateInfoKHR::default()
+            .surface(self.surface)
+            .min_image_count(self.swapchain_images.len() as u32)
+            .image_format(self.swapchain_format)
+            .image_color_space(vk::ColorSpaceKHR::SRGB_NONLINEAR)
+            .image_extent(extent)
+            .image_array_layers(1)
+            .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+            .image_sharing_mode(sharing_mode)
+            .queue_family_indices(&queue_family_indices)
+            .pre_transform(surface_caps.current_transform)
+            .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
+            .present_mode(vk::PresentModeKHR::FIFO)
+            .clipped(true)
+            .old_swapchain(self.swapchain);
+        let new_swapchain = self
+            .swapchain_loader
+            .create_swapchain(&swapchain_info, None)
+            .unwrap();
+        self.swapchain_loader
+            .destroy_swapchain(self.swapchain, None);
+        self.swapchain = new_swapchain;
+        self.swapchain_extent = extent;
+        self.swapchain_images = self
+            .swapchain_loader
+            .get_swapchain_images(self.swapchain)
+            .unwrap();
+        self.swapchain_imageview = self
+            .swapchain_images
+            .iter()
+            .map(|image| {
+                let create_info = vk::ImageViewCreateInfo::default()
+                    .image(*image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(self.swapchain_format)
+                    .components(vk::ComponentMapping {
+                        r: vk::ComponentSwizzle::IDENTITY,
+                        g: vk::ComponentSwizzle::IDENTITY,
+                        b: vk::ComponentSwizzle::IDENTITY,
+                        a: vk::ComponentSwizzle::IDENTITY,
+                    })
+                    .subresource_range(
+                        vk::ImageSubresourceRange::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .base_mip_level(0)
+                            .level_count(1)
+                            .base_array_layer(0)
+                            .layer_count(1),
+                    );
+                self.logical_device
+                    .create_image_view(&create_info, None)
+                    .unwrap()
+            })
+            .collect();
+    }
+    pub unsafe fn draw_frame(&mut self, push: &PushConstants) -> Result<(), ()> {
         //        self.logical_device.device_wait_idle().unwrap(); //THIS IS WRONG.
 
         self.logical_device
@@ -468,8 +583,40 @@ impl VulkanBackend {
                 })
                 .layer_count(1)
                 .color_attachments(&color_attachments);
+
+            self.logical_device.cmd_push_constants(
+                *cmd,
+                self.pipeline_layout,
+                vk::ShaderStageFlags::FRAGMENT,
+                0,
+                std::slice::from_raw_parts(
+                    push as *const PushConstants as *const u8,
+                    std::mem::size_of::<PushConstants>(),
+                ),
+            );
+
             self.logical_device
                 .cmd_begin_rendering(*cmd, &rendering_info);
+            self.logical_device.cmd_bind_pipeline(
+                *cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.pipeline,
+            );
+            let viewport = vk::Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: self.swapchain_extent.width as f32,
+                height: self.swapchain_extent.height as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            };
+            self.logical_device.cmd_set_viewport(*cmd, 0, &[viewport]);
+            let scissor = vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: self.swapchain_extent,
+            };
+            self.logical_device.cmd_set_scissor(*cmd, 0, &[scissor]);
+            self.logical_device.cmd_draw(*cmd, 3, 1, 0, 0);
             self.logical_device.cmd_end_rendering(*cmd);
         }
         {
@@ -534,11 +681,112 @@ impl VulkanBackend {
         self.current_frame = (self.current_frame + 1) % FRAMES_IN_FLIGHT as u32;
         Ok(())
     }
+
+    pub unsafe fn reload_frag(&mut self, module: Module) {
+        self.logical_device.device_wait_idle().unwrap();
+        let spv: Vec<u8> = module
+            .assemble()
+            .into_iter()
+            .flat_map(|x| x.to_le_bytes()) // Converts u32 to [u8; 4]
+            .collect();
+
+        self.logical_device.destroy_pipeline(self.pipeline, None);
+        self.logical_device
+            .destroy_pipeline_layout(self.pipeline_layout, None);
+        let frag_module = create_shader_module(&self.logical_device, &spv);
+        let vert_bytes = std::fs::read("vert.spv").unwrap();
+        let vert_module = create_shader_module(&self.logical_device, &vert_bytes);
+
+        let push_constant_range = vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+            .offset(0)
+            .size(std::mem::size_of::<PushConstants>() as u32);
+        let push_ranges = [push_constant_range];
+
+        let pipeline_layout_info =
+            vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push_ranges);
+        let pipeline_layout = unsafe {
+            self.logical_device
+                .create_pipeline_layout(&pipeline_layout_info, None)
+                .unwrap()
+        };
+        let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic_state =
+            vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+
+        let en = CString::new("main").unwrap();
+        let shader_stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .module(vert_module)
+                .name(&en)
+                .stage(vk::ShaderStageFlags::VERTEX),
+            vk::PipelineShaderStageCreateInfo::default()
+                .module(frag_module)
+                .name(&en)
+                .stage(vk::ShaderStageFlags::FRAGMENT),
+        ];
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let input_assembly = (vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST));
+        let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .line_width(1.0)
+            .cull_mode(vk::CullModeFlags::BACK)
+            .front_face(vk::FrontFace::CLOCKWISE);
+
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let color_attachment = vk::PipelineColorBlendAttachmentState::default()
+            .color_write_mask(vk::ColorComponentFlags::RGBA);
+        let color_attachments = [color_attachment];
+        let color_blend =
+            vk::PipelineColorBlendStateCreateInfo::default().attachments(&color_attachments);
+
+        let color_formats = [self.swapchain_format];
+        let mut rendering_info =
+            vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&color_formats);
+        let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&shader_stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .rasterization_state(&rasterizer)
+            .multisample_state(&multisample)
+            .color_blend_state(&color_blend)
+            .dynamic_state(&dynamic_state)
+            .viewport_state(&viewport_state)
+            .layout(pipeline_layout)
+            .push_next(&mut rendering_info);
+        let pipeline = unsafe {
+            self.logical_device
+                .create_graphics_pipelines(vk::PipelineCache::null(), &[pipeline_info], None)
+                .unwrap()[0]
+        };
+        self.pipeline_layout = self
+            .logical_device
+            .create_pipeline_layout(&pipeline_layout_info, None)
+            .unwrap();
+
+        self.pipeline = self
+            .logical_device
+            .create_graphics_pipelines(vk::PipelineCache::null(), &[pipeline_info], None)
+            .unwrap()[0];
+    }
+}
+fn create_shader_module(device: &ash::Device, bytes: &[u8]) -> vk::ShaderModule {
+    let code = ash::util::read_spv(&mut std::io::Cursor::new(bytes)).unwrap();
+    let info = vk::ShaderModuleCreateInfo::default().code(&code);
+    unsafe { device.create_shader_module(&info, None).unwrap() }
 }
 impl Drop for VulkanBackend {
     fn drop(&mut self) {
         unsafe {
             self.logical_device.device_wait_idle().unwrap();
+            self.logical_device.destroy_pipeline(self.pipeline, None);
+            self.logical_device
+                .destroy_pipeline_layout(self.pipeline_layout, None);
 
             for view in &self.swapchain_imageview {
                 self.logical_device.destroy_image_view(*view, None);
