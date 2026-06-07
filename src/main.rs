@@ -1,6 +1,7 @@
 use ash::vk::PushConstantsInfoKHR;
 use rspirv::{
-    binary::{Assemble, Disassemble},
+    binary::Assemble,
+    binary::Disassemble,
     dr::Operand,
 };
 use shaderc::ShaderKind;
@@ -21,7 +22,7 @@ use winit::{
     keyboard::{KeyCode, PhysicalKey},
     window::{Window, WindowAttributes, WindowId},
 };
-
+use spfrep::SpirvAsm;
 use crate::{DAG::Parser, camera::Camera, vulkan::PushConstants};
 
 mod DAG;
@@ -34,6 +35,7 @@ struct App {
     camera: Camera,
     last_ts: Instant,
     mouse_captured: bool,
+    frep_jit:DAG::SpirvAsm,
     fs: Vec<u8>,
     state: Arc<Mutex<SharedState>>,
     pub width: u32,
@@ -42,10 +44,16 @@ struct App {
 impl App {
     pub fn new(width: u32, height: u32, state: Arc<Mutex<SharedState>>) -> Self {
         let mut fs = std::fs::read("./frag.spv").unwrap();
+
+        let mut l2 = rspirv::dr::Loader::new();
+        rspirv::binary::parse_bytes(&fs, &mut l2);
+        let mut module = l2.module();
+        let frep_jit =  DAG::SpirvAsm::new(module,"frep(f1;f1;f1;" );
+
         Self {
             window: None,
             vk: None,
-            width,
+            width,frep_jit,
             height,
             fs,
             camera: Camera::new(width as f32 / height as f32),
@@ -145,20 +153,28 @@ impl ApplicationHandler for App {
                 if let Ok(mut s) = self.state.try_lock() {
                     if let Some(eq) = s.eqn.take() {
                         let mut l2 = rspirv::dr::Loader::new();
-                        rspirv::binary::parse_bytes(&self.fs, &mut l2).unwrap();
+                        rspirv::binary::parse_bytes(&self.fs, &mut l2);
                         let mut module = l2.module();
 
                         let mut parser = Parser::new(&eq);
-                        let _root = parser.parse().unwrap();
-                        parser.dag.inject_spirv(&mut module);
+                        let _root = parser.parse();
+                        match _root{
+                            Ok(root)=>{
 
-                        println!("Injected!");
 
-                        unsafe {
-                            self.vk.as_mut().unwrap().reload_frag(module);
+                                parser.dag.inject_spirv(&mut self.frep_jit);
+
+                                println!("Injected!");
+
+                                unsafe {
+                                    self.vk.as_mut().unwrap().reload_frag(&self.frep_jit.module);
+                                }
+
+
+                                println!("Reloaded!");
+                            },
+                            Err(e)=>{}
                         }
-
-                        println!("Reloaded!")
                     }
                 }
 

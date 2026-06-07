@@ -682,7 +682,7 @@ impl VulkanBackend {
         Ok(())
     }
 
-    pub unsafe fn reload_frag(&mut self, module: Module) {
+    pub unsafe fn reload_frag(&mut self, module: &Module) {
         self.logical_device.device_wait_idle().unwrap();
         let spv: Vec<u8> = module
             .assemble()

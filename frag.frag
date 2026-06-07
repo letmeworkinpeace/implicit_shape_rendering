@@ -12,7 +12,7 @@ layout(push_constant) uniform PC {
 
 vec3 ray_direction() {
     vec2 ndc = (gl_FragCoord.xy / pc.resolution) * 2.0 - 1.0;
-    vec4 world = pc.view_proj_inv * vec4(ndc, 1.0, 1.0);
+    vec4 world = pc.view_proj_inv * vec4(ndc, 0.0, 1.0);
     return normalize(world.xyz / world.w - pc.camera_pos);
 }
 

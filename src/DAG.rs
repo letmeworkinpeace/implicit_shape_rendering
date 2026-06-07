@@ -327,6 +327,169 @@ pub enum ParseError {
     ExpectedComma,
     TrailingInput,
 }
+
+/*
+Designing a better API for SPIRV assembling.
+wraps over rspirv, majorly to provide an ID.
+All internal. Cuz theres no point in revealing that shit no?
+*/
+pub struct SpirvAsm{
+    pub index:u32,
+    pub initial_bound:u32,//TODO: ADD AND FIX THIS
+    pub glslid:u32,
+    pub fn_id:u32,
+    pub float_id:u32,
+    pub bool_id:u32,
+    pub block:Block,
+    pub module:Module,
+}
+// funcsig ="frep(f1;f1;f1;"   for frep.
+impl SpirvAsm{
+    pub fn new(mut module:  Module, func_sig:&str)->Self{
+        // to find
+        //glslang450, function id, types,
+        let mut index: u32 = module.header.as_ref().unwrap().bound;
+        let mut initial_bound=  module.header.as_ref().unwrap().bound;
+        let glslid =module
+            .ext_inst_imports
+            .iter()
+            .find_map(|inst| match &inst.operands[..] {
+                [Operand::LiteralString(name)] if name == "GLSL.std.450" => inst.result_id,
+
+                _ => None,
+            })
+            .unwrap_or_else(||unreachable!());
+        let fn_id =  module
+            .debug_names
+            .iter()
+            .find_map(|x| match &x.operands[..] {
+                [Operand::IdRef(id), Operand::LiteralString(name)] if name == func_sig => {
+                    Some(*id)
+                }
+
+                _ => None,
+            })
+            .unwrap_or_else(||unreachable!());
+        let float_id = module
+            .types_global_values
+            .iter()
+            .find(|inst| {
+                inst.class.opcode == spirv::Op::TypeFloat &&
+                matches!(inst.operands.as_slice(), [Operand::LiteralBit32(32)])
+            })
+            .unwrap()
+            .result_id
+            .unwrap();
+        let bool_id =  module.types_global_values
+            .iter().find(|inst| inst.class.opcode == spirv::Op::TypeBool )
+            .map(|inst| inst.result_id.unwrap())
+            .unwrap_or_else(|| {
+                module.types_global_values.push(Instruction::new(
+                    spirv::Op::TypeBool,
+                    None,
+                    Some(index),
+                    vec![],
+                ));
+                let id = index;
+                index+=1;
+                id
+            });
+
+        let mut blk= Block::new();
+
+        blk
+            .instructions
+            .push(Instruction::new(spirv::Op::Label, None, Some(index), vec![]));
+        index += 1;
+        SpirvAsm{
+            index,glslid,fn_id,
+            module,float_id,bool_id,
+            block:blk,initial_bound
+        }
+    }
+    pub fn get_id(&mut self)->u32{/*self.index+=1;*/ return self.index;}
+    pub fn set_parameter(&mut self,index:usize,)->u32{
+        let func =  self.module
+            .functions
+            .iter_mut()
+            .find(|x| x.def_id() == Some(self.fn_id))
+            .unwrap();
+        assert!(func.parameters.len()>index);
+        self.index+=1;
+        self.block.instructions.push(Instruction::new(
+            spirv::Op::Load,
+            Some(self.float_id),
+            Some(self.index),
+            vec![Operand::IdRef(func.parameters[index].result_id.unwrap())],
+        ));
+        self.index
+    }// need to provide cid cid2 as args.
+    pub fn add_instruction(&mut self, op:spirv::Op, operands:Vec<Operand>)/*->u32*/{
+
+        self.index+=1;
+        self.block.instructions.push(Instruction::new(
+            op,
+            Some(self.float_id),
+            Some(self.index),
+            operands,
+        ));
+        /*self.index*/
+    }
+    pub fn add_bool_instruction(&mut self, op:spirv::Op, operands:Vec<Operand>)/*->u32*/{
+
+        self.index+=1;
+        self.block.instructions.push(Instruction::new(
+            op,
+            Some(self.bool_id),
+            Some(self.index),
+            operands,
+        ));
+        /*self.index*/
+    }
+    pub fn add_constant(&mut self, val:u32)/*->u32*/{
+        self.index += 1;
+        self.module.types_global_values.push(Instruction::new(
+            spirv::Op::Constant,
+            Some(self.float_id),
+            Some(self.index),
+            vec![Operand::LiteralBit32(val)],
+        ));
+
+    }
+    pub fn add_glsl_instruction(&mut self, op:GlslStd450Op, mut operands:Vec<Operand>)/*->u32*/{
+
+        self.index+=1;
+        let mut  ops=vec![Operand::IdRef(self.glslid),Operand::LiteralExtInstInteger(op as u32),];
+        ops.append(&mut operands);
+        self.block.instructions.push(Instruction::new(
+            spirv::Op::ExtInst,
+            Some(self.float_id),
+            Some(self.index),
+            ops,
+        ));
+    }
+    pub fn finish(&mut self, final_val:u32, max:u32){
+        self.block.instructions.push(Instruction::new(
+                    spirv::Op::ReturnValue,
+                    None,
+                    None,
+                    vec![Operand::IdRef(final_val as u32)],
+                ));
+        let block = std::mem::take(&mut self.block);
+
+        let mut func =  self.module
+            .functions
+            .iter_mut()
+            .find(|x| x.def_id() == Some(self.fn_id))
+            .unwrap();
+        func.blocks.clear();
+        func.blocks.push(block);
+        self.module.header.as_mut().unwrap().bound = max+1;//values.iter().max().unwrap() + 1;
+    }
+
+}
+
+
 /*
  * Design, We will take a function from the parser thingy and add our own shit.
  * 1 -  Recompute is not a big issue
@@ -376,9 +539,9 @@ impl DAG {
      *  - Write true static shader, Get most values at compile time  if possible. Use macros if required.
      */
 
-    pub fn inject_spirv(&self, md: &mut Module) /*-> Module*/
+    pub fn inject_spirv(&self,  spv:&mut SpirvAsm) /*-> Module*/
     {
-        let glsl450_id = md
+       /* let glsl450_id = md
             .ext_inst_imports
             .iter()
             .find_map(|inst| match &inst.operands[..] {
@@ -427,6 +590,7 @@ impl DAG {
         func.blocks.clear();
         let mut block = Block::new();
 
+
         block
             .instructions
             .push(Instruction::new(spirv::Op::Label, None, Some(id), vec![]));
@@ -462,36 +626,33 @@ impl DAG {
             ));
             id
         };
-        id += 1;
-        let mut values: Vec<Word> = vec![0; self.nodes.len()];
-        let offset = 0; //md.header.as_ref().unwrap().bound;
-        //let mut id: u32 = md.header.as_ref().unwrap().bound; //offset;
-        //dbg!(offset);
-        //dbg!(id);
-
+        id += 1;*/
+        let x = spv.set_parameter(0);
+        let y = spv.set_parameter(1);
+        let z=spv.set_parameter(2);
+        let mut values: Vec<Word> = vec![0; self.nodes.len()];// will be user?
+        let offset = 0;// will be user? offset is useless.
         for (i, k) in self.nodes.iter().enumerate() {
-            //println!("----------");
-            //dbg!(i);
-            //dbg!(k);
-            //dbg!(id);
-            id = match k.op {
+            /*id =*/ match k.op {
                 Op::Square => {
-                    let cid = values[k.args[0] as usize] + offset;
+                    //This entire pattern needs to go.
+                    let cid = values[k.args[0] as usize];
                     //dbg!(cid);
-                    id += 1;
-                    block.instructions.push(Instruction::new(
+                    /*
+                    spv.block.instructions.push(Instruction::new(
                         spirv::Op::FMul,
-                        Some(float),
-                        Some(id),
+                        Some(spv.float_id),
+                        Some(spv.index),
                         vec![Operand::IdRef(cid as Word), Operand::IdRef(cid as Word)],
                     ));
-                    id
-                    //                   b.f_mul(float, None, cid, cid).unwrap()
+                    spv.index=1;*/
+
+                    spv.add_instruction(spirv::Op::FMul, vec![Operand::IdRef(cid as Word), Operand::IdRef(cid as Word)]);
                 }
                 Op::Sqrt => {
                     let cid = values[k.args[0] as usize] + offset;
                     //dbg!(cid);
-                    id += 1;
+                    /*id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::ExtInst,
                         Some(float),
@@ -502,12 +663,14 @@ impl DAG {
                             Operand::IdRef(cid as Word),
                         ],
                     ));
-                    id
+                    id;*/
+                    spv.add_glsl_instruction(GlslStd450Op::Sqrt,vec![Operand::IdRef(cid as Word)]);
+
                 }
                 Op::Abs => {
                     let cid = values[k.args[0] as usize] + offset;
                     //dbg!(cid);
-                    id += 1;
+                    /*id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::ExtInst,
                         Some(float),
@@ -518,24 +681,29 @@ impl DAG {
                             Operand::IdRef(cid as Word),
                         ],
                     ));
-                    id
+                    id*/
+                    spv.add_glsl_instruction(GlslStd450Op::FAbs,vec![Operand::IdRef(cid as Word)]);
+
                 }
                 Op::Neg => {
                     let cid = values[k.args[0] as usize] + offset;
                     //dbg!(cid);
-                    id += 1;
+                    /*id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::FNegate,
                         Some(float),
                         Some(id),
                         vec![Operand::IdRef(cid as Word)],
                     ));
-                    id
+                    id*/
+                    spv.add_instruction(spirv::Op::FNegate, vec![Operand::IdRef(cid as Word)]);
+
                 }
                 Op::Sin => {
+
                     let cid = values[k.args[0] as usize] + offset;
                     //dbg!(cid);
-                    id += 1;
+                    /*id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::ExtInst,
                         Some(float),
@@ -546,12 +714,13 @@ impl DAG {
                             Operand::IdRef(cid as Word),
                         ],
                     ));
-                    id
+                    id*/
+                    spv.add_glsl_instruction(GlslStd450Op::Sin,vec![Operand::IdRef(cid as Word)]);
                 }
                 Op::Cos => {
                     let cid = values[k.args[0] as usize] + offset;
                     //dbg!(cid);
-                    id += 1;
+                    /*id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::ExtInst,
                         Some(float),
@@ -562,12 +731,13 @@ impl DAG {
                             Operand::IdRef(cid as Word),
                         ],
                     ));
-                    id
+                    id*/
+                    spv.add_glsl_instruction(GlslStd450Op::Cos,vec![Operand::IdRef(cid as Word)]);
                 }
                 Op::Tan => {
                     let cid = values[k.args[0] as usize] + offset;
                     //dbg!(cid);
-                    id += 1;
+                    /*id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::ExtInst,
                         Some(float),
@@ -578,12 +748,13 @@ impl DAG {
                             Operand::IdRef(cid as Word),
                         ],
                     ));
-                    id
+                    id*/
+                    spv.add_glsl_instruction(GlslStd450Op::Tan,vec![Operand::IdRef(cid as Word)]);
                 }
                 Op::ASin => {
                     let cid = values[k.args[0] as usize] + offset;
                     //dbg!(cid);
-                    id += 1;
+                    /*id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::ExtInst,
                         Some(float),
@@ -594,12 +765,13 @@ impl DAG {
                             Operand::IdRef(cid as Word),
                         ],
                     ));
-                    id
+                    id*/
+                    spv.add_glsl_instruction(GlslStd450Op::Asin,vec![Operand::IdRef(cid as Word)]);
                 }
                 Op::ACos => {
                     let cid = values[k.args[0] as usize] + offset;
                     //dbg!(cid);
-                    id += 1;
+                    /*id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::ExtInst,
                         Some(float),
@@ -610,12 +782,13 @@ impl DAG {
                             Operand::IdRef(cid as Word),
                         ],
                     ));
-                    id
+                    id*/
+                    spv.add_glsl_instruction(GlslStd450Op::Acos,vec![Operand::IdRef(cid as Word)]);
                 }
                 Op::ATan => {
                     let cid = values[k.args[0] as usize] + offset;
                     //dbg!(cid);
-                    id += 1;
+                    /*id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::ExtInst,
                         Some(float),
@@ -626,12 +799,13 @@ impl DAG {
                             Operand::IdRef(cid as Word),
                         ],
                     ));
-                    id
+                    id*/
+                    spv.add_glsl_instruction(GlslStd450Op::Atan,vec![Operand::IdRef(cid as Word)]);
                 }
                 Op::Log => {
                     let cid = values[k.args[0] as usize] + offset;
                     //dbg!(cid);
-                    id += 1;
+                    /*id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::ExtInst,
                         Some(float),
@@ -642,12 +816,13 @@ impl DAG {
                             Operand::IdRef(cid as Word),
                         ],
                     ));
-                    id
+                    id*/
+                    spv.add_glsl_instruction(GlslStd450Op::Log,vec![Operand::IdRef(cid as Word)]);
                 }
                 Op::Exp => {
                     let cid = values[k.args[0] as usize] + offset;
                     //dbg!(cid);
-                    id += 1;
+                    /*id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::ExtInst,
                         Some(float),
@@ -658,7 +833,8 @@ impl DAG {
                             Operand::IdRef(cid as Word),
                         ],
                     ));
-                    id
+                    id*/
+                    spv.add_glsl_instruction(GlslStd450Op::Exp,vec![Operand::IdRef(cid as Word)]);
                 }
                 Op::Add => {
                     let cid = values[k.args[0] as usize] + offset;
@@ -666,14 +842,16 @@ impl DAG {
                     let cid2 = values[k.args[1] as usize] + offset;
                     //dbg!(cid2);
 
-                    id += 1;
+                   /* id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::FAdd,
                         Some(float),
                         Some(id),
                         vec![Operand::IdRef(cid as Word), Operand::IdRef(cid2 as Word)],
                     ));
-                    id
+                    id*/
+                    spv.add_instruction(spirv::Op::FAdd, vec![Operand::IdRef(cid as Word),Operand::IdRef(cid2 as Word)]);
+
                 }
                 Op::Mul => {
                     let cid = values[k.args[0] as usize] + offset;
@@ -681,14 +859,15 @@ impl DAG {
                     let cid2 = values[k.args[1] as usize] + offset;
                     //dbg!(cid2);
 
-                    id += 1;
+                    /*id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::FMul,
                         Some(float),
                         Some(id),
                         vec![Operand::IdRef(cid as Word), Operand::IdRef(cid2 as Word)],
                     ));
-                    id
+                    id*/
+                    spv.add_instruction(spirv::Op::FMul, vec![Operand::IdRef(cid as Word),Operand::IdRef(cid2 as Word)]);
                 }
                 Op::Min => {
                     let cid = values[k.args[0] as usize] + offset;
@@ -696,7 +875,7 @@ impl DAG {
                     let cid2 = values[k.args[1] as usize] + offset;
                     //dbg!(cid2);
 
-                    id += 1;
+                    /*id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::ExtInst,
                         Some(float),
@@ -708,14 +887,16 @@ impl DAG {
                             Operand::IdRef(cid2 as Word),
                         ],
                     ));
-                    id
+                    id*/
+                    spv.add_glsl_instruction(GlslStd450Op::FMin,vec![Operand::IdRef(cid as Word),Operand::IdRef(cid2 as Word)]);
+
                 }
                 Op::Max => {
                     let cid = values[k.args[0] as usize] + offset;
                     //dbg!(cid);
                     let cid2 = values[k.args[1] as usize] + offset;
                     //dbg!(cid2);
-                    id += 1;
+                    /*id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::ExtInst,
                         Some(float),
@@ -727,35 +908,40 @@ impl DAG {
                             Operand::IdRef(cid2 as Word),
                         ],
                     ));
-                    id
+                    id*/
+                    spv.add_glsl_instruction(GlslStd450Op::FMax,vec![Operand::IdRef(cid as Word),Operand::IdRef(cid2 as Word)]);
                 }
                 Op::Sub => {
                     let cid = values[k.args[0] as usize] + offset;
                     //dbg!(cid);
                     let cid2 = values[k.args[1] as usize] + offset;
                     //dbg!(cid2);
-                    id += 1;
+                    /*id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::FSub,
                         Some(float),
                         Some(id),
                         vec![Operand::IdRef(cid as Word), Operand::IdRef(cid2 as Word)],
                     ));
-                    id
+                    id*/
+                    spv.add_instruction(spirv::Op::FSub, vec![Operand::IdRef(cid as Word),Operand::IdRef(cid2 as Word)]);
+
                 }
                 Op::Div => {
                     let cid = values[k.args[0] as usize] + offset;
                     //dbg!(cid);
                     let cid2 = values[k.args[1] as usize] + offset;
                     //dbg!(cid2);
-                    id += 1;
+                    /*id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::FDiv,
                         Some(float),
                         Some(id),
                         vec![Operand::IdRef(cid as Word), Operand::IdRef(cid2 as Word)],
                     ));
-                    id
+                    id*/
+                    spv.add_instruction(spirv::Op::FDiv, vec![Operand::IdRef(cid as Word),Operand::IdRef(cid2 as Word)]);
+
                 }
                 Op::ATan2 => {
                     let cid = values[k.args[0] as usize] + offset;
@@ -763,7 +949,7 @@ impl DAG {
                     let cid2 = values[k.args[1] as usize] + offset;
                     //dbg!(cid2);
 
-                    id += 1;
+                   /* id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::ExtInst,
                         Some(float),
@@ -775,13 +961,15 @@ impl DAG {
                             Operand::IdRef(cid2 as Word),
                         ],
                     ));
-                    id
+                    id*/
+                    spv.add_glsl_instruction(GlslStd450Op::Atan2,vec![Operand::IdRef(cid as Word),Operand::IdRef(cid2 as Word)]);
+
                 }
                 Op::Mod => {
                     let cid = values[k.args[0] as usize] + offset;
                     let cid2 = values[k.args[1] as usize] + offset;
                     //dbg!(cid);
-                    id += 1;
+                   /* id += 1;
                     //dbg!(cid2);
                     block.instructions.push(Instruction::new(
                         spirv::Op::FMod,
@@ -789,21 +977,24 @@ impl DAG {
                         Some(id),
                         vec![Operand::IdRef(cid as Word), Operand::IdRef(cid2 as Word)],
                     ));
-                    id
+                    id*/
+                    spv.add_instruction(spirv::Op::FMod, vec![Operand::IdRef(cid as Word),Operand::IdRef(cid2 as Word)]);
+
                 }
                 Op::NANFILL => {
                     let cid = values[k.args[0] as usize] + offset;
                     //dbg!(cid);
-                    id += 1;
+                    /*id += 1;
 
                     block.instructions.push(Instruction::new(
                         spirv::Op::IsNan,
                         Some(bool),
                         Some(id),
                         vec![Operand::IdRef(cid as Word)],
-                    ));
-                    let lid = id;
-                    id += 1;
+                    ));*/
+                    spv.add_bool_instruction(spirv::Op::IsNan, vec![Operand::IdRef(cid as Word)]);
+                    let lid = spv.index;
+                    /*id += 1;
                     block.instructions.push(Instruction::new(
                         spirv::Op::Select,
                         Some(float),
@@ -813,16 +1004,18 @@ impl DAG {
                             Operand::IdRef(values[k.args[1] as usize] + offset as Word),
                             Operand::IdRef(cid as Word),
                         ],
-                    ));
+                    ));*/
+                    spv.add_instruction(spirv::Op::Select, vec![Operand::IdRef(lid as Word),Operand::IdRef(values[k.args[1] as usize]  as Word),Operand::IdRef(cid as Word)]);
+
                     //dbg!(values[k.args[1] as usize] + offset);
 
-                    id
+                    //id
                 }
                 //Compare,
                 //Recip,
                 //Var, VAR WILL BE SIMULATED WITH CONST.
                 Op::Const => {
-                    id += 1;
+                    /*id += 1;
                     md.types_global_values.push(Instruction::new(
                         spirv::Op::Constant,
                         Some(float),
@@ -830,13 +1023,14 @@ impl DAG {
                         vec![Operand::LiteralBit32(k.args[0])],
                     ));
                     //dbg!(k.args[1] + offset);
-                    id
-                } //b.constant_bit32(float, k.args[0] + offset as u32),
+                    id*/
+                    spv.add_constant(k.args[0]);
+                }, //b.constant_bit32(float, k.args[0] + offset as u32),
                 Op::Pow => {
                     let cid = values[k.args[0] as usize] + offset;
                     let cid2 = values[k.args[1] as usize] + offset;
                     //dbg!(cid);
-                    id += 1;
+                    /*id += 1;
                     //dbg!(cid2);
                     block.instructions.push(Instruction::new(
                         spirv::Op::ExtInst,
@@ -849,12 +1043,12 @@ impl DAG {
                             Operand::IdRef(cid2 as Word),
                         ],
                     ));
-                    id
-                }
-                Op::X => id,
-                Op::Y => id,
-                Op::Z => id,
-            } as u32;
+                    id*/
+                    spv.add_glsl_instruction(GlslStd450Op::Pow,vec![Operand::IdRef(cid as Word),Operand::IdRef(cid2 as Word)]);
+
+                },
+                _=>{},
+            } /*as u32*/;
 
             match k.op {
                 Op::X => {
@@ -870,14 +1064,14 @@ impl DAG {
                     //println!("Z, thus value[{}] should be :{} is {}", i, z, values[i]);
                 }
                 _ => {
-                    values[i] = id;
+                    values[i] = spv.index;
                     //println!(
                     //    "{:?}, thus value[{}] should be :{} is {}",
                     //    k.op, i, id, values[i]
                     //);
                 }
             }
-            if block.instructions.len() > 0 {
+            if spv.block.instructions.len() > 0 {
                 //println!(
                 //    "The instruction added : {}",
                 //    block.instructions[block.instructions.len() - 1].disassemble()
@@ -888,14 +1082,18 @@ impl DAG {
             //values[i] = id;
         }
         //dbg!(&values);
-        block.instructions.push(Instruction::new(
+        /*spv.block.instructions.push(Instruction::new(
             spirv::Op::ReturnValue,
             None,
             None,
             vec![Operand::IdRef((values[values.len() - 1]) as u32)],
-        ));
-        func.blocks.push(block);
-        md.header.as_mut().unwrap().bound = values.iter().max().unwrap() + 1;
+        ));*/
+        //spv.finish();
+
+
+        spv.finish(values[values.len() - 1] as u32, values.iter().max().unwrap()+1);
+        //func.blocks.push(block);
+        //md.header.as_mut().unwrap().bound = values.iter().max().unwrap() + 1;
         // return md;
     }
 }

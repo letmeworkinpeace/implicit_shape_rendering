@@ -22,7 +22,7 @@ pub struct Camera {
 impl Camera {
     pub fn new(aspect: f32) -> Self {
         Self {
-            position: Vec3::new(0.0, -3.0, -3.0),
+            position: Vec3::new(0.0, 0.0, -3.0),
             yaw: 0.0,
             pitch: 0.0,
             fov: 60_f32.to_radians(),
